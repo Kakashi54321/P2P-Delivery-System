@@ -1,0 +1,339 @@
+===============================================================================
+                    SYSTEM ARCHITECTURE DIAGRAM
+           P2P Delivery System - Visual Explanation
+===============================================================================
+
+
+1. HIGH-LEVEL SYSTEM ARCHITECTURE
+==================================
+
+                         ┌─────────────────────┐
+                         │     Main.java       │
+                         │  (Demo Program)     │
+                         └──────────┬──────────┘
+                                    │
+                                    │ Uses
+                                    ▼
+                ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+                ┃    DeliverySystem (FACADE)      ┃
+                ┃  ┌────────────────────────────┐ ┃
+                ┃  │ Single Entry Point         │ ┃
+                ┃  │ - Onboard entities         │ ┃
+                ┃  │ - Create/Cancel orders     │ ┃
+                ┃  │ - Pickup/Complete orders   │ ┃
+                ┃  │ - Rate drivers             │ ┃
+                ┃  │ - Show status              │ ┃
+                ┃  └────────────────────────────┘ ┃
+                ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+                      │         │         │
+                      │         │         │
+        ┌─────────────┘         │         └─────────────┐
+        │                       │                       │
+        ▼                       ▼                       ▼
+┌──────────────┐      ┌──────────────────┐    ┌───────────────┐
+│ Data Stores  │      │    Services      │    │  Notification │
+│              │      │                  │    │   (Strategy)  │
+│ • Customers  │      │ • Assignment     │    │               │
+│ • Drivers    │      │ • Rating         │    │  ┌─────────┐  │
+│ • Items      │      │                  │    │  │ Factory │  │
+│ • Orders     │      │                  │    │  └────┬────┘  │
+│              │      │                  │    │       │       │
+│ Concurrent   │      │ Thread-safe      │    │  ┌────▼────┐  │
+│ HashMap      │      │ Services         │    │  │  Email  │  │
+└──────────────┘      └──────────────────┘    │  │   SMS   │  │
+                                               │  └─────────┘  │
+                                               └───────────────┘
+
+
+2. ORDER LIFECYCLE STATE MACHINE
+=================================
+
+    ┌─────────┐
+    │ CREATED │ ◄── Order created by customer
+    └────┬────┘
+         │
+         │ Auto-assignment (FIFO)
+         ▼
+    ┌──────────┐
+    │ ASSIGNED │ ◄── Driver assigned
+    └────┬─────┘
+         │
+         │ Driver pickup
+         ▼
+    ┌───────────┐
+    │ PICKED_UP │ ◄── Driver has the parcel
+    └────┬──────┘
+         │
+         │ Driver complete
+         ▼
+    ┌───────────┐
+    │ DELIVERED │ ◄── Customer can rate
+    └───────────┘
+
+    CANCELLATION RULES:
+    • CREATED → CANCELLED ✓
+    • ASSIGNED → CANCELLED ✓
+    • PICKED_UP → CANCELLED ✗ (Not allowed)
+    • DELIVERED → CANCELLED ✗ (Not allowed)
+
+
+3. ORDER ASSIGNMENT FLOW (Producer-Consumer Pattern)
+====================================================
+
+Customer Creates Order              Background Assignment Thread
+        │                                    │
+        ▼                                    │
+   ┌─────────┐                               │
+   │ Order   │                               │
+   │ Created │                               │
+   └────┬────┘                               │
+        │                                    │
+        │ Add to queue                       │
+        ▼                                    ▼
+   ┌────────────────────────┐    ┌─────────────────────────┐
+   │  BlockingQueue         │───▶│  Find Available Driver  │
+   │  (FIFO)                │    │  (every 100ms)          │
+   │                        │    └────────┬────────────────┘
+   │  • Thread-safe         │             │
+   │  • Blocks when empty   │             │ Driver found?
+   │  • FIFO guarantee      │             │
+   └────────────────────────┘             ├─ YES ──┐
+                                          │        │
+                                          │        ▼
+                                          │   ┌────────────┐
+                                          │   │ Assign to  │
+                                          │   │ Driver     │
+                                          │   └─────┬──────┘
+                                          │         │
+                                          │         ▼
+                                          │   ┌────────────┐
+                                          │   │ Send       │
+                                          │   │ Notification│
+                                          │   └────────────┘
+                                          │
+                                          └─ NO ───┐
+                                                   │
+                                                   ▼
+                                             ┌─────────────┐
+                                             │ Put back in │
+                                             │ queue, retry│
+                                             └─────────────┘
+
+
+4. NOTIFICATION STRATEGY PATTERN
+=================================
+
+                     ┌──────────────────────┐
+                     │ NotificationService  │
+                     │    (Interface)       │
+                     └──────────┬───────────┘
+                                │
+                                │ implements
+                ┌───────────────┼───────────────┐
+                │               │               │
+                ▼               ▼               ▼
+    ┌────────────────┐ ┌────────────┐  ┌──────────────┐
+    │ Email Service  │ │ SMS Service│  │ Future: Push │
+    └────────────────┘ └────────────┘  └──────────────┘
+                ▲               ▲
+                │               │
+                └───────┬───────┘
+                        │
+                        │ created by
+                        │
+              ┌─────────▼──────────┐
+              │  Factory Pattern   │
+              │                    │
+              │  • createDefault() │
+              │  • create("EMAIL") │
+              │  • create("SMS")   │
+              └────────────────────┘
+
+
+5. THREAD SAFETY LAYERS
+========================
+
+┌─────────────────────────────────────────────────────────────┐
+│ LAYER 1: Thread-Safe Collections                           │
+│ ┌─────────────────────────────────────────────────────────┐ │
+│ │ ConcurrentHashMap<String, Customer> customers           │ │
+│ │ ConcurrentHashMap<String, Driver> drivers               │ │
+│ │ ConcurrentHashMap<String, Order> orders                 │ │
+│ │ ConcurrentHashMap<String, Item> items                   │ │
+│ │ BlockingQueue<Order> pendingOrders                      │ │
+│ └─────────────────────────────────────────────────────────┘ │
+└─────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────┐
+│ LAYER 2: Model-Level Protection                            │
+│ ┌─────────────────────────────────────────────────────────┐ │
+│ │ Order.java:                                             │ │
+│ │   • volatile OrderStatus status                         │ │
+│ │   • synchronized updateStatus()                         │ │
+│ │                                                          │ │
+│ │ Driver.java:                                            │ │
+│ │   • volatile DriverStatus status                        │ │
+│ │   • synchronized assignOrder()                          │ │
+│ │   • synchronized addRating()                            │ │
+│ └─────────────────────────────────────────────────────────┘ │
+└─────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────┐
+│ LAYER 3: Service-Level Coordination                        │
+│ ┌─────────────────────────────────────────────────────────┐ │
+│ │ OrderAssignmentService:                                 │ │
+│ │   • Single background thread (no race conditions)       │ │
+│ │   • BlockingQueue.take() is atomic                      │ │
+│ │                                                          │ │
+│ │ RatingService:                                          │ │
+│ │   • putIfAbsent() for atomic check-and-set              │ │
+│ └─────────────────────────────────────────────────────────┘ │
+└─────────────────────────────────────────────────────────────┘
+
+
+6. DATA FLOW - Complete Order Journey
+======================================
+
+┌────────────┐
+│  Customer  │
+│   Alice    │
+└──────┬─────┘
+       │
+       │ 1. createOrder("Documents")
+       │
+       ▼
+┌──────────────────────────────────┐
+│      DeliverySystem (Facade)     │
+│  • Validates customer & item     │
+│  • Creates Order object          │
+│  • Stores in orders map          │
+│  • Sends to AssignmentService    │
+└──────────────┬───────────────────┘
+               │
+               │ 2. assignOrder(order)
+               │
+               ▼
+┌──────────────────────────────────┐
+│   OrderAssignmentService         │
+│  • Adds to BlockingQueue         │
+│  • Background thread picks up    │
+│  • Finds available driver        │
+│  • Updates order & driver status │
+└──────────────┬───────────────────┘
+               │
+               │ 3. notify events
+               │
+               ▼
+┌──────────────────────────────────┐
+│     NotificationService          │
+│  • Email to Alice: "Assigned"    │
+│  • Email to Driver: "New order"  │
+└──────────────────────────────────┘
+               │
+               │ 4. Driver pickupOrder()
+               │
+               ▼
+┌──────────────────────────────────┐
+│         Driver (David)           │
+│  • Validates assigned order      │
+│  • Updates order status          │
+│  • Sends pickup notification     │
+└──────────────┬───────────────────┘
+               │
+               │ 5. Driver completeOrder()
+               │
+               ▼
+┌──────────────────────────────────┐
+│          Order                   │
+│  • Status: DELIVERED             │
+│  • Ready for rating              │
+└──────────────┬───────────────────┘
+               │
+               │ 6. Customer rateDriver(5.0)
+               │
+               ▼
+┌──────────────────────────────────┐
+│       RatingService              │
+│  • Checks not already rated      │
+│  • Updates driver's avg rating   │
+│  • Driver available for new order│
+└──────────────────────────────────┘
+
+
+7. PACKAGE DEPENDENCY DIAGRAM
+==============================
+
+┌─────────────────────────────────────────┐
+│           com.flipkart.delivery         │
+│  ┌─────────────────────────────────┐   │
+│  │     DeliverySystem (Facade)     │   │
+│  └─────────────────────────────────┘   │
+└───────────┬─────────────────────────────┘
+            │
+            │ depends on
+            │
+     ┌──────┴────────────────────┐
+     │                           │
+     ▼                           ▼
+┌──────────────┐         ┌─────────────────┐
+│    model/    │         │    service/     │
+│              │         │                 │
+│  Customer    │         │  Notification   │
+│  Driver      │◄────────│  Assignment     │
+│  Order       │         │  Rating         │
+│  Item        │         │                 │
+│  *Status     │         │  Factory        │
+└──────┬───────┘         └─────────────────┘
+       │
+       │ throws
+       ▼
+┌──────────────┐
+│  exception/  │
+│              │
+│  Delivery    │
+│  Exception   │
+└──────────────┘
+
+
+8. TEST COVERAGE MAP
+=====================
+
+┌────────────────────────────────────────┐
+│      DeliverySystemTest (16)           │
+│  ┌──────────────────────────────────┐  │
+│  │ • Basic operations               │  │
+│  │ • Order lifecycle                │  │
+│  │ • Cancellation rules             │  │
+│  │ • Auto-assignment & queue        │  │
+│  │ • Concurrent creation            │  │
+│  │ • Rating validation              │  │
+│  │ • Edge cases                     │  │
+│  └──────────────────────────────────┘  │
+└────────────────────────────────────────┘
+            │
+            ├──────────────────┬───────────────────┐
+            │                  │                   │
+            ▼                  ▼                   ▼
+┌──────────────────┐  ┌──────────────┐   ┌──────────────┐
+│  OrderTest (6)   │  │ DriverTest(6)│   │ Future:      │
+│  • Creation      │  │ • Status     │   │ • Service    │
+│  • Transitions   │  │ • Rating     │   │   tests      │
+│  • Validation    │  │ • Validation │   │ • Mock tests │
+└──────────────────┘  └──────────────┘   └──────────────┘
+
+Total: 28 tests ✓
+
+
+===============================================================================
+     USE THESE DIAGRAMS TO EXPLAIN VISUALLY DURING THE INTERVIEW!
+===============================================================================
+
+TIPS:
+1. Draw these on whiteboard/paper during explanation
+2. Start with high-level architecture, then zoom into specifics
+3. Use the state machine diagram to explain order lifecycle
+4. Use the thread safety layers to show concurrency approach
+5. Point to relevant code while explaining each diagram
+
+===============================================================================
+
